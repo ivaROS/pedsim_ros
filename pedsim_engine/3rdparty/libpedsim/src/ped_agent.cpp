@@ -694,7 +694,7 @@ void Ped::Tagent::move(double stepSizeIn)
       }
     }
 
-    // Smooth the raw proximity factor over time so speed ramps up/down
+    // Smooth the raw proximity factor over time so speed ramps up/down/
     // gradually rather than stepping between discrete levels each frame.
     {
       const double proxSmoothTime = 0.30;  // seconds — tune for feel
