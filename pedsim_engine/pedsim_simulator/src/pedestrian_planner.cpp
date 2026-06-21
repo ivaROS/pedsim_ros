@@ -52,9 +52,20 @@ std::vector<Ped::Tvector> PedestrianPlanner::planPath(const Ped::Tvector& start,
     auto [fsx, fsy] = snapToFree(sx, sy);
     auto [fgx, fgy] = snapToFree(gx, gy);
 
-    // Planning and collision grids share the same inflation (kPlanningInflation
-    // == kCollisionBuffer == 0.20m), so a single A* pass suffices.
+    // Primary: plan with 0.35m inflation (kPlanningInflation) — keeps agents
+    // out of spaces narrower than their body. Wide corridors and doorways use
+    // this path.
     auto raw = astarOnGrid(fsx, fsy, fgx, fgy, /*useCollision=*/false);
+    if (raw.empty()) {
+        // Fallback: the 0.35m-inflated grid may block narrow-but-passable
+        // corridors. Re-snap to the 0.20m collision grid and retry — this
+        // finds paths through doorways and narrow halls that 0.35m misses.
+        // Agents that use this path may occasionally enter tight spaces;
+        // the stuck detector in agent.cpp recovers them if they get trapped.
+        auto [cfsx, cfsy] = snapToFreeCollision(sx, sy);
+        auto [cfgx, cfgy] = snapToFreeCollision(gx, gy);
+        raw = astarOnGrid(cfsx, cfsy, cfgx, cfgy, /*useCollision=*/true);
+    }
     if (raw.empty()) {
         ROS_DEBUG("[PedestrianPlanner] A* found no path (%.1f,%.1f)->(%.1f,%.1f)",
                   start.x, start.y, goal.x, goal.y);
@@ -239,6 +250,12 @@ std::vector<Ped::Tvector> PedestrianPlanner::astarOnGrid(int sx, int sy,
             return path;
         }
 
+        // Normalised cross-product tiebreaker: among nodes with equal f, prefer
+        // those closest to the direct start→goal line. Because the line is the
+        // same for A→B and B→A, both directions prefer the same side of any
+        // obstacle — producing mirror paths instead of a one-way circuit loop.
+        float pathLen = std::hypot(float(gx - sx), float(gy - sy)) + 1e-6f;
+
         for (int i = 0; i < 8; i++) {
             int nx = cur.x + DX[i], ny = cur.y + DY[i];
             if (nx < 0 || nx >= width_ || ny < 0 || ny >= height_) continue;
@@ -249,7 +266,10 @@ std::vector<Ped::Tvector> PedestrianPlanner::astarOnGrid(int sx, int sy,
                 g[ni]      = ng;
                 parent[ni] = ci;
                 float h = std::hypot(float(nx - gx), float(ny - gy));
-                open.push({nx, ny, ng, ng + h});
+                float cross = std::abs(float(nx - sx) * float(gy - sy)
+                                     - float(ny - sy) * float(gx - sx))
+                              / pathLen;
+                open.push({nx, ny, ng, ng + h + cross * 0.001f});
             }
         }
     }

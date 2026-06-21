@@ -44,11 +44,14 @@
 #include <ros/ros.h>
 #include <unordered_map>
 
-// Consecutive path-failure counter per agent. When a goal is unreachable
-// for kMaxPathFailures replans in a row, the agent skips to its next
-// waypoint rather than idling against an impassable destination forever.
-static std::unordered_map<std::string, int> pathFailCountByAgent;
-static constexpr int kMaxPathFailures = 1;
+// Stuck detector: safety net for agents that enter narrow corridors via the
+// 0.20m fallback path and get physically trapped. If the agent moves less
+// than kStuckThreshold metres in kStuckWindow seconds, skip the waypoint.
+// Doorways clear in < 1s so they never trigger this.
+static std::unordered_map<std::string, Ped::Tvector> stuckCheckPosByAgent;
+static std::unordered_map<std::string, double>       stuckTimerByAgent;
+static constexpr double kStuckWindow    = 3.0;
+static constexpr double kStuckThreshold = 0.15;
 
 Agent::Agent() {
   Ped::Tagent::setType(Ped::Tagent::ADULT);
@@ -566,25 +569,50 @@ void Agent::move(double h) {
     } else if (state == AgentStateMachine::AgentState::StateBackUp){
       moveByMoveList();
     } else {
-      // Advance the global path queue and expose the current sub-goal so that
-      // move() steers toward it instead of the final waypoint. Pop in a loop
-      // so all "already passed" cells are consumed in a single tick — this
-      // keeps the effective look-ahead at ~0.4 m regardless of cell density.
-      while (!pathQueue_.empty() &&
-             (pathQueue_.front() - p).length() < PedestrianPlanner::kSubGoalLookahead)
-        pathQueue_.pop_front();
-      if (!pathQueue_.empty()) {
-        pathSubGoal    = pathQueue_.front();
-        hasPathSubGoal = true;
+      // When A* found no path, stay completely still. Robot avoidance can
+      // still move the agent; clearing pathFailIdle_ then lets it replan
+      // from the new position on the next planning cycle.
+      if (!pathFailIdle_) {
+        // Advance the global path queue and expose the current sub-goal so
+        // that move() steers toward it instead of the final waypoint.
+        while (!pathQueue_.empty() &&
+               (pathQueue_.front() - p).length() < PedestrianPlanner::kSubGoalLookahead)
+          pathQueue_.pop_front();
+        if (!pathQueue_.empty()) {
+          pathSubGoal    = pathQueue_.front();
+          hasPathSubGoal = true;
+        }
       }
-      // When the queue empties we deliberately keep hasPathSubGoal = true so
-      // the agent continues steering toward the last A*-snapped cell rather
-      // than falling back to raw waypoint direction, which can point straight
-      // through a wall when the scenario waypoint sits inside the buffer zone.
-      // hasPathSubGoal is cleared only by clearPath() and planAndSetPath().
+      bool robotAvoidanceApplied = false;
 
-      // Robot avoidance temporarily disabled.
-      Ped::Tagent::move(h);
+      if (SCENE.robot != nullptr && SCENE.robot != this) {
+        robotAvoidanceApplied =
+            applyExternalRobotAvoidance(SCENE.robot->getPosition(), h);
+      }
+
+      if (!robotAvoidanceApplied) {
+        for (auto robot : SCENE.getRobots()) {
+          auto robotState = robot->getState();
+          robotAvoidanceApplied =
+              applyExternalRobotAvoidance(
+                  Ped::Tvector(
+                      robotState.pose.position.x,
+                      robotState.pose.position.y,
+                      robotState.pose.position.z),
+                  h);
+          if (robotAvoidanceApplied) {
+            break;
+          }
+        }
+      }
+
+      if (robotAvoidanceApplied) {
+        pathFailIdle_ = false;  // robot moved us; replan from new position
+      } else if (pathFailIdle_) {
+        v = Ped::Tvector(0.0, 0.0, 0.0);
+      } else {
+        Ped::Tagent::move(h);
+      }
     }
 
     // Hard wall constraint: if any movement landed the agent inside an
@@ -638,6 +666,28 @@ void Agent::move(double h) {
       }
     }
 
+    // Stuck detector: catches agents that entered a narrow corridor via the
+    // 0.20m fallback path and are now physically blocked. Circles also
+    // register as < 0.15m net displacement over 3s if they're very tight.
+    {
+      Ped::Tvector& checkPos  = stuckCheckPosByAgent[getId()];
+      double&       stuckTime = stuckTimerByAgent[getId()];
+      if ((p - checkPos).length() > kStuckThreshold) {
+        stuckTime = 0.0;
+        checkPos  = p;
+      } else {
+        stuckTime += h;
+        if (stuckTime >= kStuckWindow) {
+          stuckTime = 0.0;
+          checkPos  = p;
+          clearPath();
+          updateDestination();
+          if (currentDestination != nullptr)
+            planAndSetPath(currentDestination->getPosition());
+        }
+      }
+    }
+
     updateDirection();
   }
 
@@ -671,24 +721,13 @@ void Agent::planAndSetPath(const Ped::Tvector& goal)
             // Still have a partial route — keep following it.
             return;
         }
-        // No path and no queue: destination is unreachable. Track consecutive
-        // failures; after kMaxPathFailures, skip this waypoint so the agent
-        // doesn't idle against an impassable goal forever (e.g. funnel trap,
-        // waypoint inside a wall). Until the threshold is reached, stand still
-        // so the agent doesn't spin trying to steer directly through a wall.
-        int& fails = pathFailCountByAgent[getId()];
-        fails++;
-        if (fails >= kMaxPathFailures) {
-            fails = 0;
-            updateDestination();  // advance to next waypoint in the cycle
-            hasPathSubGoal = false;
-        } else {
-            hasPathSubGoal = true;
-            pathSubGoal    = p;
-        }
+        // A* found no path to this waypoint. Stay idle — velocity is zeroed
+        // in move() while this flag is set. The stuck detector in move()
+        // fires after kStuckWindow seconds and advances to the next waypoint.
+        pathFailIdle_ = true;
         return;
     }
-    pathFailCountByAgent[getId()] = 0;  // reset on success
+    pathFailIdle_ = false;  // clear on success
     pathQueue_.clear();
     hasPathSubGoal = false;
     for (std::size_t i = 1; i < path.size(); i++)
@@ -716,6 +755,7 @@ void Agent::clearPath()
 {
     pathQueue_.clear();
     hasPathSubGoal = false;
+    pathFailIdle_ = false;
 }
 
 const QList<Waypoint*>& Agent::getWaypoints() const { return destinations; }
@@ -747,9 +787,31 @@ bool Agent::needNewDestination() const {
 
 bool Agent::hasCompletedDestination() const {
   if (waypointplanner == nullptr)
-  {
     return false;
+
+  // While idling due to A* failure, never declare the destination complete —
+  // the stuck detector will advance the waypoint after kStuckWindow seconds.
+  if (pathFailIdle_) return false;
+
+  // The raw waypoint (W) may sit inside the wall-inflation buffer, so A*
+  // snaps it to W'. isWithinArea() only checks distance to W, so the agent
+  // orbits W' indefinitely when W is unreachable. The path queue is only
+  // empty after the agent has consumed all planned cells (i.e. it has
+  // reached the vicinity of the goal), so an empty queue + active subgoal
+  // is sufficient to declare the destination complete — no extra distance
+  // check needed (adding one creates a timing race with move()).
+  if (pathQueue_.empty() && hasPathSubGoal) {
+    static FILE* dbg2 = std::fopen("/tmp/pedsim_dest.log", "w");
+    if (dbg2) {
+      Ped::Twaypoint* wp = waypointplanner->getCurrentWaypoint();
+      fprintf(dbg2, "DEST_COMPLETE agent=%s pos=(%.2f,%.2f) subgoal=(%.2f,%.2f) wpDist=%.2f\n",
+              getId().c_str(), p.x, p.y, pathSubGoal.x, pathSubGoal.y,
+              wp ? (wp->getPosition() - p).length() : -1.0);
+      fflush(dbg2);
+    }
+    return true;
   }
+
   return waypointplanner->hasCompletedDestination();
 }
 

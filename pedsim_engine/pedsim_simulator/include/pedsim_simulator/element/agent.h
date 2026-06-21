@@ -277,6 +277,7 @@ class Agent : public ScenarioElement, public Ped::Tagent {
   std::string socialStateOverride;
 
   std::deque<Ped::Tvector> pathQueue_;
+  bool pathFailIdle_ = false;
 };
 
 #endif

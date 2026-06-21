@@ -8,9 +8,9 @@
 class PedestrianPlanner {
 public:
     // Tunable parameters — edit pedestrian_planner.cpp for descriptions.
-    static constexpr double kPlanningInflation = 0.20;
+    static constexpr double kPlanningInflation = 0.35;
     static constexpr double kCollisionBuffer   = 0.20;
-    static constexpr double kSubGoalLookahead  = 0.40;
+    static constexpr double kSubGoalLookahead  = 0.60;
     static constexpr double kMinPlanDistance   = 0.00;
     // Minimum clearance each intermediate path cell must have from any wall.
     // Paths that narrow below this value are rejected before the agent enters.

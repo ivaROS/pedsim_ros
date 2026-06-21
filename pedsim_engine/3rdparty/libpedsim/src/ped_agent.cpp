@@ -437,11 +437,13 @@ bool Ped::Tagent::applyExternalRobotAvoidance(
     double stepSizeIn)
 {
   const double eps = 1e-6;
-  const double detectionRange = 4.0;
-  const double releaseRange = 5.0;
-  const double behindReleaseDistance = 1.0;
+  const double detectionRange = 6.0;
+  const double releaseRange = 7.0;
+  // cos(100°) — engage avoidance for robots within 100° of the goal direction,
+  // covering the full forward hemisphere plus 10° past each side (200° arc).
+  const double cosEngageAngle = -0.1736;
   const double sideDecisionThreshold = 0.15;
-  const double maxTurnRate = 1.40;  
+  const double maxTurnRate = 1.40;
   const double lateralSmoothing = 0.22;
 
   if (scene == nullptr || getTeleop())
@@ -491,11 +493,11 @@ bool Ped::Tagent::applyExternalRobotAvoidance(
     return false;
   }
 
-  double forwardDistance =
-      toRobot.x * goalDirection.x +
-      toRobot.y * goalDirection.y;
+  double cosToRobot = (robotDistance > eps)
+      ? (toRobot.x * goalDirection.x + toRobot.y * goalDirection.y) / robotDistance
+      : 0.0;
 
-  if (forwardDistance < behindReleaseDistance)
+  if (cosToRobot < cosEngageAngle)
   {
     externalRobotAvoidanceStateByAgent.erase(id);
     return false;
