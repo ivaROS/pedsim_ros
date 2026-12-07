@@ -358,6 +358,13 @@ bool PedestrianPlanner::passableCollision(int gx, int gy) const
     return collisionGrid_[gy * width_ + gx];
 }
 
+bool PedestrianPlanner::isFreeWorld(double wx, double wy) const
+{
+    if (!ready_) return true;
+    auto g = worldToGrid(wx, wy);
+    return passable(g.first, g.second);
+}
+
 Ped::Tvector PedestrianPlanner::clampToFreeSpace(const Ped::Tvector& oldPos,
                                                    const Ped::Tvector& newPos) const
 {

@@ -21,6 +21,9 @@
 // #include <flatland_msgs/RespawnModels.h>
 #include <iostream>
 #include <pedsim_simulator/rng.h>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QMap>
 #include <ros/package.h>
 
 int SceneServices::agents_index_ = 20;
@@ -68,6 +71,11 @@ bool SceneServices::cb_spawnPeds(pedsim_srvs::SpawnPeds::Request &request, pedsi
 {
   std::vector<flatland_msgs::Model> flatland_models;
 
+  // walking groups: ped.configuration may hold {"group": "<id>"}; peds with
+  // the same id walk together (first one listed leads).
+  QList<QString> groupOrder;
+  QMap<QString, QList<Agent *>> groupMembers;
+
   for (auto &ped : request.peds)
   {
     std::vector<pedsim::id> new_agent_ids = generateAgentIds(ped.id, ped.number_of_peds);
@@ -75,10 +83,34 @@ bool SceneServices::cb_spawnPeds(pedsim_srvs::SpawnPeds::Request &request, pedsi
     // add ped to pedsim
     addAgentClusterToPedsim(ped, new_agent_ids);
 
+    QString groupKey = groupKeyFromConfiguration(ped.configuration);
+    if (!groupKey.isEmpty())
+    {
+      if (!groupMembers.contains(groupKey))
+        groupOrder.append(groupKey);
+      for (auto &id : new_agent_ids)
+      {
+        Agent *a = SCENE.getAgent(id);
+        if (a != nullptr)
+          groupMembers[groupKey].append(a);
+      }
+    }
+
     // add flatland models to spawn_models service request
     std::vector<flatland_msgs::Model> new_models = getFlatlandModels(ped, new_agent_ids);
     flatland_models.insert(flatland_models.end(), new_models.begin(), new_models.end());
   }
+
+  for (const QString &key : groupOrder)
+  {
+    if (groupMembers[key].size() < 2)
+    {
+      ROS_WARN("pedsim: group '%s' has only one ped, ignoring", key.toStdString().c_str());
+      continue;
+    }
+    SCENE.addGroup(groupMembers[key]);
+  }
+
   if (env_is_flatland)
   {
     bool res = spawnModelsInFlatland(flatland_models);
@@ -86,6 +118,21 @@ bool SceneServices::cb_spawnPeds(pedsim_srvs::SpawnPeds::Request &request, pedsi
     return res;
   }
   return true;
+}
+
+QString SceneServices::groupKeyFromConfiguration(const std::string &configuration)
+{
+  if (configuration.empty())
+    return QString();
+  QJsonDocument doc = QJsonDocument::fromJson(QByteArray::fromStdString(configuration));
+  if (!doc.isObject())
+    return QString();
+  QJsonValue g = doc.object().value("group");
+  if (g.isString())
+    return g.toString();
+  if (g.isDouble())
+    return QString::number(g.toInt());
+  return QString();
 }
 
 bool SceneServices::cb_respawnPeds(pedsim_srvs::SpawnPeds::Request &request,

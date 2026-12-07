@@ -34,6 +34,11 @@ public:
     Ped::Tvector clampToFreeSpace(const Ped::Tvector& oldPos,
                                    const Ped::Tvector& newPos) const;
 
+    // True if (wx, wy) is free on the inflated planning grid (the same grid
+    // clampToFreeSpace uses). Used to shrink walking-group formation offsets
+    // near walls. Returns true when the planner has no map.
+    bool isFreeWorld(double wx, double wy) const;
+
 private:
     PedestrianPlanner() = default;
     PedestrianPlanner(const PedestrianPlanner&) = delete;

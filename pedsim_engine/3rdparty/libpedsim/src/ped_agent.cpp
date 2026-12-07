@@ -228,6 +228,12 @@ Ped::Tvector Ped::Tagent::socialForce() const
     {
       continue;
     }
+    // Members of the same walking group do not avoid each other; their
+    // spacing is handled by the group repulsion force.
+    if (groupId >= 0 && other->groupId == groupId)
+    {
+      continue;
+    }
 
     Tvector diff = other->p - p;
 
@@ -575,7 +581,9 @@ bool Ped::Tagent::applyExternalRobotAvoidance(
   }
 
   double speedScale = 1.0 - 0.25 * proximity;
-  double cruiseSpeed = 0.90 * vmaxDefault * speedScale;
+  // groupSpeedFactor: keep walking-group spacing while avoiding the robot
+  double cruiseSpeed = std::min(0.90 * vmaxDefault * speedScale * groupSpeedFactor,
+                                1.15 * vmaxDefault);
 
   if (v.length() > eps)
   {
@@ -649,6 +657,8 @@ void Ped::Tagent::move(double stepSizeIn)
     double proximityFactor = 1.0;
     for (const Ped::Tagent* other : neighbors) {
       if (other->id == id || other->getType() == ROBOT) continue;
+      // Group mates walk together: no head-on / following slowdown.
+      if (groupId >= 0 && other->groupId == groupId) continue;
       Tvector diff     = other->p - p;
       double  dist     = diff.length();
       if (dist < 1e-6) continue;
@@ -706,7 +716,11 @@ void Ped::Tagent::move(double stepSizeIn)
     }
 
     // Fixed walking speed. This avoids acceleration buildup.
-    const double cruiseSpeed = 0.90 * vmaxDefault * proximityFactor;
+    // groupSpeedFactor keeps walking-group members in formation (1.0 when
+    // not in a group). Catching up may exceed the normal cruise speed a bit.
+    const double cruiseSpeed =
+        std::min(0.90 * vmaxDefault * proximityFactor * groupSpeedFactor,
+                 1.15 * vmaxDefault);
 
     // Turning control.
     // Higher = tighter turns. Lower = smoother turns.

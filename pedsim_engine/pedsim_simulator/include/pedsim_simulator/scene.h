@@ -123,6 +123,11 @@ class Scene : public QObject, protected Ped::Tscene {
   Agent* getAgent(pedsim::id id) const;
   Agent* getAgentById(pedsim::id idIn) const;
   QList<AgentGroup*> getGroups();
+  // Build a walking group from already-added agents. The first agent is the
+  // leader. Assigns formation slots, the group id used by libpedsim and the
+  // group gaze / coherence / repulsion forces. Returns nullptr if < 2 agents.
+  AgentGroup* addGroup(const QList<Agent*>& members);
+  static void attachGroupForces(Agent* agent, AgentGroup* group);
   QMap<QString, AttractionArea*> getAttractions();
   const QList<Wall*>& getWalls() const;
   const QList<Obstacle*>& getObstacles() const;

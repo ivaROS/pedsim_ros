@@ -186,6 +186,16 @@ class LIBEXPORT Tagent {
   // waypoint direction produced by desiredForce().
   Ped::Tvector pathSubGoal;
   bool         hasPathSubGoal = false;
+
+ public:
+  // Walking-group membership (-1 = not in a group). Set by the simulator layer.
+  // Members of the same group skip the social force and the proximity
+  // slowdown triggers between each other; group cohesion is handled by the
+  // group forces and by groupSpeedFactor.
+  int    groupId = -1;
+  // Multiplies the cruise speed in move(); set every tick by the group logic
+  // (<1 when ahead of the formation slot, >1 when lagging behind).
+  double groupSpeedFactor = 1.0;
 };
 }
 #endif

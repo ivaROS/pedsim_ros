@@ -33,6 +33,7 @@
 #define _agent_h_
 
 #include <deque>
+#include <vector>
 #include <pedsim/types.h>
 #include <pedsim/ped_agent.h>
 #include <pedsim_simulator/element/scenarioelement.h>
@@ -175,6 +176,16 @@ class Agent : public ScenarioElement, public Ped::Tagent {
   void clearPath();
   bool hasActivePath() const { return !pathQueue_.empty(); }
 
+  // walking groups (see Scene::addGroup)
+  // The leader (first group member) chooses destinations and plans one A*
+  // path from the group's centre of mass. Every member follows that path
+  // shifted sideways by its formation slot; the along-path slot lag is held
+  // by scaling the walking speed (groupSpeedFactor).
+  void setGroupSlot(double lateral, double lag);
+  Agent* getGroupLeader() const;
+  bool isGroupFollower() const;
+  Ped::Tvector getGroupCenter() const;
+
   // misc
   void disableForce(const QString& forceNameIn);
   void enableForce(const QString& forceNameIn);
@@ -278,6 +289,20 @@ class Agent : public ScenarioElement, public Ped::Tagent {
 
   std::deque<Ped::Tvector> pathQueue_;
   bool pathFailIdle_ = false;
+
+  // walking groups
+  void planOwnPath(const Ped::Tvector& goal);
+  void applyGroupPath(const std::vector<Ped::Tvector>& path);
+  void trimPathBehind();
+  void updateGroupSpeed();
+  double groupSlotLateral_ = 0.0;  // m, + = left of walking direction
+  double groupSlotLag_ = 0.0;      // m, + = ahead of the group centre
+  // leader only: path shared with the members
+  std::vector<Ped::Tvector> groupPath_;
+  Waypoint* groupPathDestination_ = nullptr;
+  int groupPathVersion_ = 0;
+  // follower only: last leader path version copied
+  int copiedGroupPathVersion_ = -1;
 };
 
 #endif

@@ -397,7 +397,11 @@ void AgentStateMachine::doStateTransition() {
       }
     }
 
-    if ((state == StateWalking || state == StateRunning) && agent->isStuck()) {
+    // walking-group members slowed down on purpose (keeping formation or
+    // single-file spacing) are not stuck
+    const bool groupHolding = agent->isInGroup() && agent->groupSpeedFactor < 0.7;
+    if ((state == StateWalking || state == StateRunning) && !groupHolding &&
+        agent->isStuck()) {
       // Replan to the current destination. Do NOT advance to next destination —
       // skipping waypoints mid-journey causes all agents to U-turn simultaneously.
       agent->lastIsStuckCheck = agent->lastIsStuckCheck + ros::Duration(10.0);

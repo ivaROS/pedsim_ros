@@ -34,6 +34,8 @@
 #include <pedsim_simulator/agentstatemachine.h>
 #include <pedsim_simulator/config.h>
 #include <pedsim_simulator/element/agent.h>
+#include <pedsim_simulator/element/agentgroup.h>
+#include <algorithm>
 #include <pedsim_simulator/pedestrian_planner.h>
 #include <pedsim_simulator/element/robot.h>
 #include <pedsim_simulator/element/waypoint.h>
@@ -301,6 +303,15 @@ Waypoint* Agent::getPreviousDestination() {
 Ped::Twaypoint* Agent::updateDestination() {
   // if (id == 1) ROS_WARN("updating destination, current index: %d", destinationIndex);
   
+  // walking-group followers always go where their leader goes
+  if (isGroupFollower()) {
+    Agent* leader = getGroupLeader();
+    if (leader->currentDestination != nullptr) {
+      currentDestination = leader->currentDestination;
+      return currentDestination;
+    }
+  }
+
   // assign new destination
   if (!destinations.isEmpty()) {
     previousDestinationIndex = destinationIndex;
@@ -572,6 +583,16 @@ void Agent::move(double h) {
       // When A* found no path, stay completely still. Robot avoidance can
       // still move the agent; clearing pathFailIdle_ then lets it replan
       // from the new position on the next planning cycle.
+      if (isGroupFollower()) {
+        // Pick up a fresh leader plan (new destination or leader replan).
+        Agent* leader = getGroupLeader();
+        if (leader->groupPathVersion_ != copiedGroupPathVersion_ &&
+            !leader->groupPath_.empty() &&
+            leader->groupPathDestination_ == currentDestination) {
+          applyGroupPath(leader->groupPath_);
+          copiedGroupPathVersion_ = leader->groupPathVersion_;
+        }
+      }
       if (!pathFailIdle_) {
         // Advance the global path queue and expose the current sub-goal so
         // that move() steers toward it instead of the final waypoint.
@@ -583,6 +604,7 @@ void Agent::move(double h) {
           hasPathSubGoal = true;
         }
       }
+      updateGroupSpeed();
       bool robotAvoidanceApplied = false;
 
       if (SCENE.robot != nullptr && SCENE.robot != this) {
@@ -672,7 +694,8 @@ void Agent::move(double h) {
     {
       Ped::Tvector& checkPos  = stuckCheckPosByAgent[getId()];
       double&       stuckTime = stuckTimerByAgent[getId()];
-      if ((p - checkPos).length() > kStuckThreshold) {
+      // a group follower deliberately waiting for its leader is not stuck
+      if ((p - checkPos).length() > kStuckThreshold || groupSpeedFactor == 0.0) {
         stuckTime = 0.0;
         checkPos  = p;
       } else {
@@ -682,8 +705,14 @@ void Agent::move(double h) {
           checkPos  = p;
           clearPath();
           updateDestination();
-          if (currentDestination != nullptr)
-            planAndSetPath(currentDestination->getPosition());
+          if (currentDestination != nullptr) {
+            // A stuck follower plans its own route; it rejoins the shared
+            // group path at the leader's next replan.
+            if (isGroupFollower())
+              planOwnPath(currentDestination->getPosition());
+            else
+              planAndSetPath(currentDestination->getPosition());
+          }
         }
       }
     }
@@ -698,6 +727,35 @@ void Agent::move(double h) {
 }
 
 void Agent::planAndSetPath(const Ped::Tvector& goal)
+{
+    if (isInGroup() && group->memberCount() > 1) {
+        Agent* leader = getGroupLeader();
+        if (leader == this) {
+            // One plan for the whole group, from the group's centre of mass.
+            PedestrianPlanner& planner = PedestrianPlanner::instance();
+            auto path = planner.planPath(getGroupCenter(), goal);
+            if (path.empty())
+                path = planner.planPath(p, goal);
+            if (!path.empty()) {
+                groupPath_ = path;
+                groupPathDestination_ = currentDestination;
+                groupPathVersion_++;
+                applyGroupPath(path);
+                return;
+            }
+        } else if (!leader->groupPath_.empty() &&
+                   leader->groupPathDestination_ == currentDestination) {
+            applyGroupPath(leader->groupPath_);
+            copiedGroupPathVersion_ = leader->groupPathVersion_;
+            return;
+        }
+        // otherwise: plan alone; move() switches to the leader's path as
+        // soon as the leader publishes one for this destination.
+    }
+    planOwnPath(goal);
+}
+
+void Agent::planOwnPath(const Ped::Tvector& goal)
 {
     auto path = PedestrianPlanner::instance().planPath(p, goal);
 
@@ -733,6 +791,11 @@ void Agent::planAndSetPath(const Ped::Tvector& goal)
     for (std::size_t i = 1; i < path.size(); i++)
         pathQueue_.push_back(path[i]);
 
+    trimPathBehind();
+}
+
+void Agent::trimPathBehind()
+{
     // snapToSafe() may place the A* start behind the agent (it snaps to the
     // nearest clearance-safe cell, not necessarily the one ahead). The leading
     // waypoints in the queue would then be behind the agent, causing a 180-degree
@@ -749,6 +812,176 @@ void Agent::planAndSetPath(const Ped::Tvector& goal)
             pathQueue_.erase(pathQueue_.begin(),
                              pathQueue_.begin() + static_cast<std::ptrdiff_t>(closest));
     }
+}
+
+void Agent::applyGroupPath(const std::vector<Ped::Tvector>& path)
+{
+    // Follow the shared group path shifted sideways by this member's slot.
+    // Where the free width is too small for the formation (corridor, doorway,
+    // gap between obstacles) the whole formation is compressed by the same
+    // factor, down to 0 = everybody on the centre line (single file; the
+    // longitudinal spacing in updateGroupSpeed() then orders them in a file).
+    // Every member computes the same factor from the same shared path, so the
+    // left-to-right order is kept.
+    PedestrianPlanner& planner = PedestrianPlanner::instance();
+    const int n = static_cast<int>(path.size());
+    // A* returns an 8-connected staircase; estimate the local direction over
+    // about +-1 m of path so diagonal stretches do not turn into a zigzag
+    // (which would make outer members walk farther than inner ones).
+    const double kDirSpanDist = 1.0;
+    // start narrowing this far before a narrow spot, widen this far after it
+    const double kNarrowLookDist = 1.0;
+    const double kProbeStep = 0.05;
+
+    pathFailIdle_ = false;
+    pathQueue_.clear();
+    hasPathSubGoal = false;
+    if (n < 2) return;
+
+    // formation extent to the left / right of the centre line
+    double maxLeft = 0.0, maxRight = 0.0;
+    if (group != nullptr) {
+        for (const Agent* m : group->getMembers()) {
+            maxLeft = std::max(maxLeft, m->groupSlotLateral_);
+            maxRight = std::max(maxRight, -m->groupSlotLateral_);
+        }
+    }
+
+    std::vector<Ped::Tvector> leftDir(n, Ped::Tvector(0.0, 0.0));
+    std::vector<double> scale(n, 1.0);
+    for (int i = 0; i < n; i++) {
+        int lo = i, hi = i;
+        while (lo > 0 && (path[i] - path[lo]).length() < kDirSpanDist) lo--;
+        while (hi < n - 1 && (path[hi] - path[i]).length() < kDirSpanDist) hi++;
+        Ped::Tvector d = path[hi] - path[lo];
+        if (d.length() < 1e-6) { scale[i] = 0.0; continue; }
+        leftDir[i] = d.normalized().leftNormalVector();
+
+        // free width on each side, probed outward from the centre line
+        auto freeExtent = [&](double sign, double need) {
+            double ext = 0.0;
+            while (ext + kProbeStep <= need + 1e-9) {
+                Ped::Tvector c = path[i] + leftDir[i] * (sign * (ext + kProbeStep));
+                if (!planner.isFreeWorld(c.x, c.y)) break;
+                ext += kProbeStep;
+            }
+            return ext;
+        };
+        if (maxLeft > 1e-6) scale[i] = std::min(scale[i], freeExtent(+1.0, maxLeft) / maxLeft);
+        if (maxRight > 1e-6) scale[i] = std::min(scale[i], freeExtent(-1.0, maxRight) / maxRight);
+    }
+
+    for (int i = 1; i < n; i++) {
+        // narrowest spot within +-kNarrowLookDist along the path
+        double s = scale[i];
+        for (int j = i - 1; j >= 0 && (path[i] - path[j]).length() < kNarrowLookDist; j--)
+            s = std::min(s, scale[j]);
+        for (int j = i + 1; j < n && (path[j] - path[i]).length() < kNarrowLookDist; j++)
+            s = std::min(s, scale[j]);
+        pathQueue_.push_back(path[i] + leftDir[i] * (groupSlotLateral_ * s));
+    }
+    trimPathBehind();
+
+    static FILE* gdbg = std::fopen("/tmp/pedsim_group.log", "w");
+    if (gdbg) {
+        Agent* leader = getGroupLeader();
+        std::fprintf(gdbg, "%.1f GROUPPATH agent=%s leader=%s ver=%d pos=(%.2f,%.2f) dest=(%.2f,%.2f) leaderDest=(%.2f,%.2f) n=%zu front=(%.2f,%.2f) back=(%.2f,%.2f)\n",
+            ros::Time::now().toSec(), getId().c_str(), leader ? leader->getId().c_str() : "-",
+            leader ? leader->groupPathVersion_ : -1, p.x, p.y,
+            currentDestination ? currentDestination->getx() : 0.0, currentDestination ? currentDestination->gety() : 0.0,
+            leader && leader->currentDestination ? leader->currentDestination->getx() : 0.0,
+            leader && leader->currentDestination ? leader->currentDestination->gety() : 0.0,
+            pathQueue_.size(),
+            pathQueue_.empty() ? 0.0 : pathQueue_.front().x, pathQueue_.empty() ? 0.0 : pathQueue_.front().y,
+            pathQueue_.empty() ? 0.0 : pathQueue_.back().x, pathQueue_.empty() ? 0.0 : pathQueue_.back().y);
+        std::fflush(gdbg);
+    }
+}
+
+void Agent::updateGroupSpeed()
+{
+    // Gaze + coherence analogue for the constant-speed controller: a member
+    // ahead of its formation slot slows down, one behind speeds up.
+    groupSpeedFactor = 1.0;
+    if (!isInGroup() || group->memberCount() < 2 || !hasPathSubGoal) return;
+
+    // A follower at the end of its path waits for the leader to pick the
+    // next destination (the constant-speed controller would otherwise circle).
+    if (isGroupFollower() && pathQueue_.empty() &&
+        (pathSubGoal - p).length() < PedestrianPlanner::kSubGoalLookahead) {
+        groupSpeedFactor = 0.0;
+        return;
+    }
+
+    // "forward" = the group's mean walking direction (falls back to the own
+    // sub-goal direction when the group is (nearly) standing)
+    Ped::Tvector dir(0.0, 0.0);
+    for (const Agent* m : group->getMembers()) dir += m->getVelocity();
+    const bool groupMoving = dir.length() >= 0.1 * group->memberCount();
+    if (!groupMoving)
+        dir = pathSubGoal - p;
+    if (dir.length() < 1e-6) return;
+    dir.normalize();
+
+    const double kGain = 0.5;  // speed change per metre of slot error
+    double along = Ped::Tvector::dotProduct(p - getGroupCenter(), dir);
+    double error = along - groupSlotLag_;  // > 0: too far ahead
+    double factor = std::max(0.6, std::min(1.25, 1.0 - kGain * error));
+
+    // Single-file spacing: when the formation is squeezed, members end up on
+    // (nearly) the same line. The one behind keeps a gap instead of walking
+    // into its group mate (group mates are exempt from the usual avoidance).
+    const double kFileLateral = 0.45;  // |lateral| below this = same file
+    const double kFileStop = 0.40;     // stop when the mate ahead is this close
+    const double kFileFree = 0.80;     // full speed from this distance on
+    // While the group walks, "ahead" is measured along the shared direction,
+    // so it is antisymmetric and two members never wait for each other.
+    // While it (nearly) stands, e.g. turning at a waypoint, directions differ
+    // per member, so a member only yields to mates listed before it (strict
+    // priority: no deadlock).
+    const QList<Agent*>& members = group->getMembers();
+    const int myIndex = members.indexOf(const_cast<Agent*>(this));
+    Ped::Tvector leftOfDir = dir.leftNormalVector();
+    for (int k = 0; k < members.size(); k++) {
+        const Agent* other = members[k];
+        if (other == this) continue;
+        if (!groupMoving && k > myIndex) continue;
+        Ped::Tvector d = other->getPosition() - p;
+        double ahead = Ped::Tvector::dotProduct(d, dir);
+        double lateral = std::abs(Ped::Tvector::dotProduct(d, leftOfDir));
+        if (lateral > kFileLateral || ahead > kFileFree) continue;
+        // (almost) level with each other: the later group member yields
+        if (ahead < 0.05 && !(std::abs(ahead) < 0.05 && k < myIndex)) continue;
+        double f = (ahead - kFileStop) / (kFileFree - kFileStop);
+        factor = std::min(factor, std::max(0.0, std::min(1.0, f)));
+    }
+    groupSpeedFactor = factor;
+}
+
+void Agent::setGroupSlot(double lateral, double lag)
+{
+    groupSlotLateral_ = lateral;
+    groupSlotLag_ = lag;
+}
+
+Agent* Agent::getGroupLeader() const
+{
+    if (group == nullptr || group->getMembers().isEmpty()) return nullptr;
+    return group->getMembers().first();
+}
+
+bool Agent::isGroupFollower() const
+{
+    Agent* leader = getGroupLeader();
+    return leader != nullptr && leader != this;
+}
+
+Ped::Tvector Agent::getGroupCenter() const
+{
+    if (group == nullptr || group->getMembers().isEmpty()) return p;
+    Ped::Tvector sum(0.0, 0.0);
+    for (const Agent* m : group->getMembers()) sum += m->getPosition();
+    return sum / static_cast<double>(group->memberCount());
 }
 
 void Agent::clearPath()
@@ -788,6 +1021,14 @@ bool Agent::needNewDestination() const {
 bool Agent::hasCompletedDestination() const {
   if (waypointplanner == nullptr)
     return false;
+
+  // A walking-group follower never decides on its own: its destination is
+  // "complete" exactly when the leader has switched to a new one.
+  if (isGroupFollower()) {
+    Agent* leader = getGroupLeader();
+    if (leader->currentDestination != nullptr)
+      return currentDestination != leader->currentDestination;
+  }
 
   // While idling due to A* failure, never declare the destination complete —
   // the stuck detector will advance the waypoint after kStuckWindow seconds.

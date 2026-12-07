@@ -31,6 +31,7 @@
 
 #include <pedsim_simulator/config.h>
 #include <pedsim_simulator/scene.h>
+#include <pedsim_simulator/pedestrian_planner.h>
 
 #include <pedsim/ped_tree.h>
 #include <pedsim_simulator/element/robot.h>
@@ -46,6 +47,8 @@
 #include <pedsim_simulator/force/grouprepulsionforce.h>
 #include <pedsim_simulator/force/randomforce.h>
 #include <QGraphicsScene>
+#include <algorithm>
+#include <vector>
 
 #include <ros/ros.h>
 
@@ -288,22 +291,7 @@ void Scene::dissolveClusters() {
 
         if (currentGroup->memberCount() > 1) {
           currentAgent->setGroup(currentGroup);
-          // → Gaze Force
-          GroupGazeForce* gazeForce = new GroupGazeForce(currentAgent);
-          gazeForce->setGroup(currentGroup);
-          currentAgent->addForce(gazeForce);
-
-          // → Coherence Force
-          GroupCoherenceForce* coherenceForce =
-              new GroupCoherenceForce(currentAgent);
-          coherenceForce->setGroup(currentGroup);
-          currentAgent->addForce(coherenceForce);
-
-          // → Repulsion Force
-          GroupRepulsionForce* repulsionForce =
-              new GroupRepulsionForce(currentAgent);
-          repulsionForce->setGroup(currentGroup);
-          currentAgent->addForce(repulsionForce);
+          attachGroupForces(currentAgent, currentGroup);
         }
       }
     }
@@ -313,6 +301,117 @@ void Scene::dissolveClusters() {
   }
 
   agentClusters.clear();
+}
+
+void Scene::attachGroupForces(Agent* agent, AgentGroup* group) {
+  // → Gaze Force
+  GroupGazeForce* gazeForce = new GroupGazeForce(agent);
+  gazeForce->setGroup(group);
+  agent->addForce(gazeForce);
+
+  // → Coherence Force
+  GroupCoherenceForce* coherenceForce = new GroupCoherenceForce(agent);
+  coherenceForce->setGroup(group);
+  agent->addForce(coherenceForce);
+
+  // → Repulsion Force
+  GroupRepulsionForce* repulsionForce = new GroupRepulsionForce(agent);
+  repulsionForce->setGroup(group);
+  agent->addForce(repulsionForce);
+}
+
+// Formation slots (lateral, lag) in metres, relative to the walking
+// direction: + lateral = left, + lag = ahead. Shapes follow the V / triangle
+// formations observed for walking groups (Moussaid et al. 2010): pairs walk
+// abreast, in a triple the middle person walks slightly behind.
+static void groupFormationSlots(int n, std::vector<double>& lateral,
+                                std::vector<double>& lag) {
+  const double s = 0.75;  // lateral spacing between neighbours
+  lateral.assign(n, 0.0);
+  lag.assign(n, 0.0);
+  if (n == 2) {
+    lateral = {-0.5 * s, 0.5 * s};
+  } else if (n == 3) {
+    lateral = {-s, 0.0, s};
+    lag = {0.0, -0.5, 0.0};
+  } else if (n == 4) {
+    lateral = {-1.5 * s, -0.5 * s, 0.5 * s, 1.5 * s};
+    lag = {0.0, -0.5, -0.5, 0.0};
+  } else {
+    // rows of three, each a small V, rows 0.9 m apart
+    for (int i = 0; i < n; i++) {
+      int row = i / 3;
+      int k = i % 3;
+      int inRow = std::min(3, n - row * 3);
+      lateral[i] = (k - (inRow - 1) / 2.0) * s;
+      lag[i] = -0.9 * row - ((inRow == 3 && k == 1) ? 0.5 : 0.0);
+    }
+  }
+  // centre the formation on the group's centre of mass
+  double mLat = 0.0, mLag = 0.0;
+  for (int i = 0; i < n; i++) { mLat += lateral[i]; mLag += lag[i]; }
+  for (int i = 0; i < n; i++) { lateral[i] -= mLat / n; lag[i] -= mLag / n; }
+}
+
+AgentGroup* Scene::addGroup(const QList<Agent*>& members) {
+  if (members.size() < 2) return nullptr;
+
+  static int nextGroupId = 0;
+  const int groupId = nextGroupId++;
+
+  AgentGroup* group = new AgentGroup();
+  for (Agent* a : members) group->addMember(a);  // first = leader
+  agentGroups.append(group);
+
+  // a follower spawned inside an obstacle starts at the leader instead
+  PedestrianPlanner& planner = PedestrianPlanner::instance();
+  Ped::Tvector leaderPos = members.first()->getPosition();
+  for (Agent* a : members) {
+    if (!planner.isFreeWorld(a->getx(), a->gety())) {
+      a->setPosition(leaderPos.x, leaderPos.y);
+      a->initialPosX = leaderPos.x;
+      a->initialPosY = leaderPos.y;
+    }
+  }
+
+  // walking direction at spawn: group centre → leader's first waypoint that
+  // is not at the spawn spot
+  Ped::Tvector com(0.0, 0.0);
+  for (Agent* a : members) com += a->getPosition();
+  com /= members.size();
+  Ped::Tvector dir(1.0, 0.0);
+  for (Waypoint* wp : members.first()->getWaypoints()) {
+    Ped::Tvector d = wp->getPosition() - com;
+    if (d.length() > 0.5) {
+      dir = d.normalized();
+      break;
+    }
+  }
+  Ped::Tvector left = dir.leftNormalVector();
+
+  // give slots by current left-to-right order so nobody has to cross over
+  std::vector<double> lateral, lag;
+  groupFormationSlots(members.size(), lateral, lag);
+  std::vector<int> slotOrder(members.size()), agentOrder(members.size());
+  for (int i = 0; i < members.size(); i++) slotOrder[i] = agentOrder[i] = i;
+  std::sort(slotOrder.begin(), slotOrder.end(),
+            [&](int a, int b) { return lateral[a] < lateral[b]; });
+  std::sort(agentOrder.begin(), agentOrder.end(), [&](int a, int b) {
+    return Ped::Tvector::dotProduct(members[a]->getPosition() - com, left) <
+           Ped::Tvector::dotProduct(members[b]->getPosition() - com, left);
+  });
+
+  for (int i = 0; i < members.size(); i++) {
+    Agent* a = members[agentOrder[i]];
+    a->setGroup(group);
+    a->groupId = groupId;
+    a->setGroupSlot(lateral[slotOrder[i]], lag[slotOrder[i]]);
+    attachGroupForces(a, group);
+  }
+
+  ROS_INFO("pedsim: walking group %d with %d members, leader %s", groupId,
+           members.size(), members.first()->getId().c_str());
+  return group;
 }
 
 bool Scene::addAgent(Agent* agent) {
