@@ -3,7 +3,6 @@
     <arg name="sfm" default="pysocial" />
     <arg name="scene_file" default="" />
     <arg name="visualize" default="false" />
-    <arg name="ped_config" default="$(find pedsim_ros)/config/pedestrians.yaml" doc="pedestrian settings (walking groups, ...)" />
 
     <arg name="has_sfm" value="$(eval arg('sfm') != '')" />
     
@@ -26,7 +25,6 @@
             <param name="simulation_factor" value="1" type="double" />
             <param name="pedsim_update_rate" value="30.0" type="double" />
             <param name="scene_file" value="$(arg scene_file)" type="string" />
-            <rosparam file="$(arg ped_config)" command="load" />
         </node>
     </group>
 

@@ -453,11 +453,7 @@ void Simulator::publishGroups()
     return;
   }
 
-  if (SCENE.getGroups().size() < 1)
-  {
-    return;
-  }
-
+  // published also when empty, so listeners see groups disappear
   pedsim_msgs::AgentGroups sim_groups;
   sim_groups.header = createMsgHeader();
 
