@@ -3,6 +3,23 @@
 # launch/pedsim.launch (pass ped_config:=<file> to use another file).
 # Read on every (re)spawn, so `rosparam set /pedsim_simulator/groups/...`
 # takes effect from the next episode.
+#
+# Walking groups are normally set up in the arena scenario JSON
+# (simulation-setup/worlds/<map>/scenarios/<file>.json), which pedsim reads
+# itself when the task generator runs in scenario mode:
+#
+#   "obstacles": {"dynamic": [
+#       {"name": "g_head_0", "group": "head_on_triple", ...},   <- leader (listed first)
+#       {"name": "g_head_1", "group": "head_on_triple", ...},
+#       ...
+#   ]}
+#
+# and, optionally, a top-level block with the same keys as below that
+# overrides these defaults for that scenario:
+#
+#   "pedestrian_groups": {"auto": true, "lambda": 1.6, "max_join_distance": 6.0, "seed": 3}
+#
+# The values here are the defaults used when the scenario does not set them.
 
 groups:
   # Walking groups: members walk together. The first member leads (picks the
@@ -15,6 +32,7 @@ groups:
   # zero-truncated Poisson(lambda) distribution, largest groups first; each
   # group is the next ungrouped ped plus its nearest ungrouped peds.
   # lambda 1.1 -> per group about 55 % alone, 30 % pairs, 11 % triples.
+  # Applied to peds that are not already in a group.
   auto: false
   lambda: 1.1
   max_join_distance: 4.0   # m, peds farther from the leader do not join
@@ -25,11 +43,12 @@ groups:
   spawn_in_formation: true
   lateral_spacing: 0.75    # m between members walking side by side
 
-  # Fixed groups by ped name (the scenario "name"), first name = leader.
-  # These come first, then peds the spawner tagged with a "group" key, then
-  # auto groups for whoever is left. Names not in the current scenario are
-  # ignored.
+  # Fixed groups by ped name, first name = leader. Take precedence over
+  # "group" keys; names not in the current scenario are ignored.
   explicit: []
   # explicit:
   #   - [agent0, agent1]
   #   - [agent5, agent6, agent7]
+
+  # ROS param holding the active scenario file name (task generator)
+  scenario_file_param: /task_generator_server/SCENARIO_file

@@ -10,6 +10,7 @@
 #define _scene_service_h_
 
 #include <ros/ros.h>
+#include <QJsonObject>
 #include <pedsim_simulator/scene.h>
 #include <pedsim_simulator/waypointplanner/waypointplanner.h>
 #include <pedsim_srvs/SpawnPeds.h>
@@ -122,7 +123,8 @@ private:
   std::vector<pedsim::id> removePedsInPedsim();
   bool addAgentClusterToPedsim(pedsim_msgs::Ped ped, std::vector<pedsim::id> ids);
   static QString groupKeyFromConfiguration(const std::string &configuration);
-  void formWalkingGroups(const QList<Agent *> &spawned, const QMap<Agent *, QString> &configGroupKeys);
+  void formWalkingGroups(const QList<Agent *> &spawned, const QMap<Agent *, QString> &spawnerGroupKeys);
+  static QJsonObject loadActiveScenario();
   static void placeInFormation(const QList<Agent *> &group, double spacing);
   std::vector<flatland_msgs::Model> getFlatlandModels(pedsim_msgs::Ped ped, std::vector<pedsim::id> ids);
   std::vector<pedsim::id> generateAgentIds(pedsim::id base, int n);

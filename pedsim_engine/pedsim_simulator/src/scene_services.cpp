@@ -23,6 +23,10 @@
 #include <pedsim_simulator/rng.h>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QJsonArray>
+#include <QFile>
+#include <QFileInfo>
+#include <QDir>
 #include <QMap>
 #include <QSet>
 #include <pedsim_simulator/pedestrian_planner.h>
@@ -125,31 +129,112 @@ bool SceneServices::cb_spawnPeds(pedsim_srvs::SpawnPeds::Request &request, pedsi
   return true;
 }
 
-// Walking groups, configured under ~groups (config/pedestrians.yaml of
-// pedsim_ros). Sources, in order of precedence:
-//   1. ~groups/explicit: lists of ped names, first name = leader
-//   2. "group" key in Ped.configuration (set by the spawner, e.g. scenario)
-//   3. ~groups/auto: random groups as in pedsim / SCOPE: zero-truncated
+// The arena scenario JSON that is currently active (task generator in
+// scenario mode): <map folder>/scenarios/<SCENARIO_file>. Empty if none.
+QJsonObject SceneServices::loadActiveScenario()
+{
+  std::string tmObstacles, scenarioFile, mapPath, scenarioParam;
+  ros::NodeHandle pnh("~");
+  pnh.param<std::string>("groups/scenario_file_param", scenarioParam,
+                         "/task_generator_server/SCENARIO_file");
+  if (ros::param::get("/tm_obstacles", tmObstacles) && tmObstacles != "scenario")
+    return QJsonObject();
+  if (!ros::param::get(scenarioParam, scenarioFile) || scenarioFile.empty() ||
+      !ros::param::get("/map_path", mapPath))
+    return QJsonObject();
+
+  // map_path = <worlds>/<map>/map/map.yaml  ->  <worlds>/<map>/scenarios/<file>
+  QDir mapDir = QFileInfo(QString::fromStdString(mapPath)).dir();  // .../<map>/map
+  mapDir.cdUp();                                                   // .../<map>
+  QString path = mapDir.filePath("scenarios/" + QString::fromStdString(scenarioFile));
+
+  QFile file(path);
+  if (!file.open(QIODevice::ReadOnly))
+  {
+    ROS_WARN("pedsim: cannot read scenario %s for walking groups", path.toStdString().c_str());
+    return QJsonObject();
+  }
+  QJsonDocument doc = QJsonDocument::fromJson(file.readAll());
+  return doc.isObject() ? doc.object() : QJsonObject();
+}
+
+// Walking groups. Settings come from ~groups (config/pedestrians.yaml of
+// pedsim_ros) and can be overridden per scenario by a top-level
+// "pedestrian_groups" object in the arena scenario JSON (same keys).
+// Members, in order of precedence:
+//   1. explicit: lists of ped names, first name = leader
+//   2. "group" key of a ped: in the scenario JSON (obstacles.dynamic[].group)
+//      or sent by the spawner in Ped.configuration; first listed ped leads
+//   3. auto: random groups as in pedsim / SCOPE: zero-truncated
 //      Poisson(lambda) group sizes, largest first, each group = next free ped
 //      plus its nearest free peds within max_join_distance
 void SceneServices::formWalkingGroups(const QList<Agent *> &spawned,
-                                      const QMap<Agent *, QString> &configGroupKeys)
+                                      const QMap<Agent *, QString> &spawnerGroupKeys)
 {
   ros::NodeHandle pnh("~");
-  bool enabled = true;
-  pnh.param("groups/enabled", enabled, true);
-  if (!enabled || spawned.size() < 2)
-    return;
-
-  bool autoGroups = false, inFormation = true;
+  bool enabled = true, autoGroups = false, inFormation = true;
   double lambda = 1.1, maxJoin = 4.0, spacing = 0.75;
   int seed = -1;
+  pnh.param("groups/enabled", enabled, true);
   pnh.param("groups/auto", autoGroups, false);
   pnh.param("groups/lambda", lambda, 1.1);
   pnh.param("groups/max_join_distance", maxJoin, 4.0);
   pnh.param("groups/spawn_in_formation", inFormation, true);
   pnh.param("groups/lateral_spacing", spacing, 0.75);
   pnh.param("groups/seed", seed, -1);
+
+  QList<QStringList> explicitNames;
+  XmlRpc::XmlRpcValue explicitGroups;
+  if (pnh.getParam("groups/explicit", explicitGroups) &&
+      explicitGroups.getType() == XmlRpc::XmlRpcValue::TypeArray)
+  {
+    for (int i = 0; i < explicitGroups.size(); i++)
+    {
+      if (explicitGroups[i].getType() != XmlRpc::XmlRpcValue::TypeArray)
+        continue;
+      QStringList names;
+      for (int j = 0; j < explicitGroups[i].size(); j++)
+        if (explicitGroups[i][j].getType() == XmlRpc::XmlRpcValue::TypeString)
+          names << QString::fromStdString(static_cast<std::string>(explicitGroups[i][j]));
+      explicitNames.append(names);
+    }
+  }
+
+  // per-scenario settings and "group" keys from the arena scenario JSON
+  QMap<QString, QString> scenarioGroupKeys;  // ped name -> group key
+  QJsonObject scenario = loadActiveScenario();
+  if (!scenario.isEmpty())
+  {
+    QJsonObject cfg = scenario.value("pedestrian_groups").toObject();
+    if (cfg.contains("enabled")) enabled = cfg.value("enabled").toBool(enabled);
+    if (cfg.contains("auto")) autoGroups = cfg.value("auto").toBool(autoGroups);
+    if (cfg.contains("lambda")) lambda = cfg.value("lambda").toDouble(lambda);
+    if (cfg.contains("max_join_distance")) maxJoin = cfg.value("max_join_distance").toDouble(maxJoin);
+    if (cfg.contains("spawn_in_formation")) inFormation = cfg.value("spawn_in_formation").toBool(inFormation);
+    if (cfg.contains("lateral_spacing")) spacing = cfg.value("lateral_spacing").toDouble(spacing);
+    if (cfg.contains("seed")) seed = cfg.value("seed").toInt(seed);
+    if (cfg.contains("explicit"))
+    {
+      explicitNames.clear();
+      for (const QJsonValue &g : cfg.value("explicit").toArray())
+      {
+        QStringList names;
+        for (const QJsonValue &n : g.toArray())
+          names << n.toString();
+        explicitNames.append(names);
+      }
+    }
+    for (const QJsonValue &v : scenario.value("obstacles").toObject().value("dynamic").toArray())
+    {
+      QJsonObject ped = v.toObject();
+      QJsonValue g = ped.value("group");
+      QString key = g.isString() ? g.toString() : (g.isDouble() ? QString::number(g.toInt()) : QString());
+      if (!key.isEmpty())
+        scenarioGroupKeys[ped.value("name").toString()] = key;
+    }
+  }
+  if (!enabled || spawned.size() < 2)
+    return;
 
   QList<QList<Agent *>> groups;
   QSet<Agent *> assigned;
@@ -161,37 +246,29 @@ void SceneServices::formWalkingGroups(const QList<Agent *> &spawned,
       assigned.insert(a);
   };
 
-  // 1. explicit groups from the config file
-  XmlRpc::XmlRpcValue explicitGroups;
-  if (pnh.getParam("groups/explicit", explicitGroups) &&
-      explicitGroups.getType() == XmlRpc::XmlRpcValue::TypeArray)
+  // 1. explicit groups
+  for (const QStringList &names : explicitNames)
   {
-    for (int i = 0; i < explicitGroups.size(); i++)
-    {
-      if (explicitGroups[i].getType() != XmlRpc::XmlRpcValue::TypeArray)
-        continue;
-      QList<Agent *> g;
-      for (int j = 0; j < explicitGroups[i].size(); j++)
-      {
-        if (explicitGroups[i][j].getType() != XmlRpc::XmlRpcValue::TypeString)
-          continue;
-        std::string name = static_cast<std::string>(explicitGroups[i][j]);
-        for (Agent *a : spawned)
-          if (a->getId() == name && !assigned.contains(a) && !g.contains(a))
-            g.append(a);
-      }
-      takeGroup(g);
-    }
+    QList<Agent *> g;
+    for (const QString &name : names)
+      for (Agent *a : spawned)
+        if (QString::fromStdString(a->getId()) == name && !assigned.contains(a) && !g.contains(a))
+          g.append(a);
+    takeGroup(g);
   }
 
-  // 2. groups given by the spawner
+  // 2. "group" keys (spawner first, then scenario JSON)
   QList<QString> keyOrder;
   QMap<QString, QList<Agent *>> byKey;
   for (Agent *a : spawned)
   {
-    if (assigned.contains(a) || !configGroupKeys.contains(a))
+    if (assigned.contains(a))
       continue;
-    const QString &key = configGroupKeys[a];
+    QString key = spawnerGroupKeys.value(a);
+    if (key.isEmpty())
+      key = scenarioGroupKeys.value(QString::fromStdString(a->getId()));
+    if (key.isEmpty())
+      continue;
     if (!byKey.contains(key))
       keyOrder.append(key);
     byKey[key].append(a);
