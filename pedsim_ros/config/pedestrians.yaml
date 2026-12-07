@@ -1,0 +1,35 @@
+# Pedestrian settings for pedsim_simulator.
+# Loaded into the pedsim_simulator node's private namespace by
+# launch/pedsim.launch (pass ped_config:=<file> to use another file).
+# Read on every (re)spawn, so `rosparam set /pedsim_simulator/groups/...`
+# takes effect from the next episode.
+
+groups:
+  # Walking groups: members walk together. The first member leads (picks the
+  # destinations and plans one A* path for the group); the others follow in
+  # formation (pairs side by side, triples / fours as a V), squeeze into
+  # single file in narrow passages and keep the leader's speed.
+  enabled: true
+
+  # Random groups as in pedsim / SCOPE: group sizes are drawn from a
+  # zero-truncated Poisson(lambda) distribution, largest groups first; each
+  # group is the next ungrouped ped plus its nearest ungrouped peds.
+  # lambda 1.1 -> per group about 55 % alone, 30 % pairs, 11 % triples.
+  auto: false
+  lambda: 1.1
+  max_join_distance: 4.0   # m, peds farther from the leader do not join
+  seed: -1                 # >= 0 makes the random groups reproducible
+
+  # Move followers next to their leader when spawned. Otherwise they start at
+  # their own spawn position and walk into formation.
+  spawn_in_formation: true
+  lateral_spacing: 0.75    # m between members walking side by side
+
+  # Fixed groups by ped name (the scenario "name"), first name = leader.
+  # These come first, then peds the spawner tagged with a "group" key, then
+  # auto groups for whoever is left. Names not in the current scenario are
+  # ignored.
+  explicit: []
+  # explicit:
+  #   - [agent0, agent1]
+  #   - [agent5, agent6, agent7]

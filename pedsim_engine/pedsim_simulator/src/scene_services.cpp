@@ -24,6 +24,10 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QMap>
+#include <QSet>
+#include <pedsim_simulator/pedestrian_planner.h>
+#include <algorithm>
+#include <random>
 #include <ros/package.h>
 
 int SceneServices::agents_index_ = 20;
@@ -71,10 +75,10 @@ bool SceneServices::cb_spawnPeds(pedsim_srvs::SpawnPeds::Request &request, pedsi
 {
   std::vector<flatland_msgs::Model> flatland_models;
 
-  // walking groups: ped.configuration may hold {"group": "<id>"}; peds with
-  // the same id walk together (first one listed leads).
-  QList<QString> groupOrder;
-  QMap<QString, QList<Agent *>> groupMembers;
+  // all newly spawned agents in request order, plus the walking-group key a
+  // ped may carry in ped.configuration ({"group": "<id>"})
+  QList<Agent *> spawned;
+  QMap<Agent *, QString> configGroupKeys;
 
   for (auto &ped : request.peds)
   {
@@ -84,16 +88,14 @@ bool SceneServices::cb_spawnPeds(pedsim_srvs::SpawnPeds::Request &request, pedsi
     addAgentClusterToPedsim(ped, new_agent_ids);
 
     QString groupKey = groupKeyFromConfiguration(ped.configuration);
-    if (!groupKey.isEmpty())
+    for (auto &id : new_agent_ids)
     {
-      if (!groupMembers.contains(groupKey))
-        groupOrder.append(groupKey);
-      for (auto &id : new_agent_ids)
-      {
-        Agent *a = SCENE.getAgent(id);
-        if (a != nullptr)
-          groupMembers[groupKey].append(a);
-      }
+      Agent *a = SCENE.getAgent(id);
+      if (a == nullptr)
+        continue;
+      spawned.append(a);
+      if (!groupKey.isEmpty())
+        configGroupKeys[a] = groupKey;
     }
 
     // add flatland models to spawn_models service request
@@ -101,14 +103,17 @@ bool SceneServices::cb_spawnPeds(pedsim_srvs::SpawnPeds::Request &request, pedsi
     flatland_models.insert(flatland_models.end(), new_models.begin(), new_models.end());
   }
 
-  for (const QString &key : groupOrder)
+  formWalkingGroups(spawned, configGroupKeys);
+
+  // followers may have been moved next to their leader
+  for (auto &model : flatland_models)
   {
-    if (groupMembers[key].size() < 2)
+    Agent *a = SCENE.getAgent(model.name);
+    if (a != nullptr)
     {
-      ROS_WARN("pedsim: group '%s' has only one ped, ignoring", key.toStdString().c_str());
-      continue;
+      model.pose.x = a->getx();
+      model.pose.y = a->gety();
     }
-    SCENE.addGroup(groupMembers[key]);
   }
 
   if (env_is_flatland)
@@ -118,6 +123,206 @@ bool SceneServices::cb_spawnPeds(pedsim_srvs::SpawnPeds::Request &request, pedsi
     return res;
   }
   return true;
+}
+
+// Walking groups, configured under ~groups (config/pedestrians.yaml of
+// pedsim_ros). Sources, in order of precedence:
+//   1. ~groups/explicit: lists of ped names, first name = leader
+//   2. "group" key in Ped.configuration (set by the spawner, e.g. scenario)
+//   3. ~groups/auto: random groups as in pedsim / SCOPE: zero-truncated
+//      Poisson(lambda) group sizes, largest first, each group = next free ped
+//      plus its nearest free peds within max_join_distance
+void SceneServices::formWalkingGroups(const QList<Agent *> &spawned,
+                                      const QMap<Agent *, QString> &configGroupKeys)
+{
+  ros::NodeHandle pnh("~");
+  bool enabled = true;
+  pnh.param("groups/enabled", enabled, true);
+  if (!enabled || spawned.size() < 2)
+    return;
+
+  bool autoGroups = false, inFormation = true;
+  double lambda = 1.1, maxJoin = 4.0, spacing = 0.75;
+  int seed = -1;
+  pnh.param("groups/auto", autoGroups, false);
+  pnh.param("groups/lambda", lambda, 1.1);
+  pnh.param("groups/max_join_distance", maxJoin, 4.0);
+  pnh.param("groups/spawn_in_formation", inFormation, true);
+  pnh.param("groups/lateral_spacing", spacing, 0.75);
+  pnh.param("groups/seed", seed, -1);
+
+  QList<QList<Agent *>> groups;
+  QSet<Agent *> assigned;
+  auto takeGroup = [&](const QList<Agent *> &g) {
+    if (g.size() < 2)
+      return;
+    groups.append(g);
+    for (Agent *a : g)
+      assigned.insert(a);
+  };
+
+  // 1. explicit groups from the config file
+  XmlRpc::XmlRpcValue explicitGroups;
+  if (pnh.getParam("groups/explicit", explicitGroups) &&
+      explicitGroups.getType() == XmlRpc::XmlRpcValue::TypeArray)
+  {
+    for (int i = 0; i < explicitGroups.size(); i++)
+    {
+      if (explicitGroups[i].getType() != XmlRpc::XmlRpcValue::TypeArray)
+        continue;
+      QList<Agent *> g;
+      for (int j = 0; j < explicitGroups[i].size(); j++)
+      {
+        if (explicitGroups[i][j].getType() != XmlRpc::XmlRpcValue::TypeString)
+          continue;
+        std::string name = static_cast<std::string>(explicitGroups[i][j]);
+        for (Agent *a : spawned)
+          if (a->getId() == name && !assigned.contains(a) && !g.contains(a))
+            g.append(a);
+      }
+      takeGroup(g);
+    }
+  }
+
+  // 2. groups given by the spawner
+  QList<QString> keyOrder;
+  QMap<QString, QList<Agent *>> byKey;
+  for (Agent *a : spawned)
+  {
+    if (assigned.contains(a) || !configGroupKeys.contains(a))
+      continue;
+    const QString &key = configGroupKeys[a];
+    if (!byKey.contains(key))
+      keyOrder.append(key);
+    byKey[key].append(a);
+  }
+  for (const QString &key : keyOrder)
+    takeGroup(byKey[key]);
+
+  // 3. random groups
+  if (autoGroups && lambda > 0.0)
+  {
+    static int spawnCount = 0;
+    spawnCount++;
+    std::mt19937 rng(seed >= 0 ? static_cast<unsigned>(seed + spawnCount)
+                               : std::random_device{}());
+    std::poisson_distribution<int> poisson(lambda);
+
+    QList<Agent *> unassigned;
+    for (Agent *a : spawned)
+      if (!assigned.contains(a) && a->getType() != Ped::Tagent::ROBOT)
+        unassigned.append(a);
+
+    std::vector<int> sizes;
+    for (int remaining = unassigned.size(); remaining > 0;)
+    {
+      int size = 0;
+      while (size == 0)
+        size = poisson(rng);
+      size = std::min(size, remaining);
+      sizes.push_back(size);
+      remaining -= size;
+    }
+    std::sort(sizes.rbegin(), sizes.rend());
+
+    for (int size : sizes)
+    {
+      if (unassigned.isEmpty())
+        break;
+      Agent *leader = unassigned.takeFirst();
+      if (size < 2)
+        continue;
+      std::vector<std::pair<double, Agent *>> candidates;
+      for (Agent *a : unassigned)
+      {
+        double d = (a->getPosition() - leader->getPosition()).length();
+        if (d <= maxJoin)
+          candidates.push_back({d, a});
+      }
+      std::sort(candidates.begin(), candidates.end(),
+                [](const std::pair<double, Agent *> &x, const std::pair<double, Agent *> &y) { return x.first < y.first; });
+      QList<Agent *> g{leader};
+      for (size_t k = 0; k < candidates.size() && g.size() < size; k++)
+      {
+        g.append(candidates[k].second);
+        unassigned.removeOne(candidates[k].second);
+      }
+      takeGroup(g);
+    }
+  }
+
+  // build the groups
+  QMap<int, int> histogram;
+  for (const QList<Agent *> &g : groups)
+  {
+    Agent *leader = g.first();
+    for (Agent *a : g)
+    {
+      // one walking speed for the whole group
+      a->setVmax(leader->vmaxDefault);
+      a->vmaxDefault = leader->vmaxDefault;
+    }
+    if (inFormation)
+      placeInFormation(g, spacing);
+    SCENE.addGroup(g, spacing);
+    histogram[g.size()]++;
+  }
+  if (!groups.isEmpty())
+  {
+    QStringList parts;
+    for (auto it = histogram.begin(); it != histogram.end(); ++it)
+      parts << QString("%1x size %2").arg(it.value()).arg(it.key());
+    ROS_INFO("pedsim: %d walking groups (%s), %d of %d peds grouped",
+             groups.size(), parts.join(", ").toStdString().c_str(),
+             assigned.size(), spawned.size());
+  }
+}
+
+// Move followers next to the leader, alternating left / right of the leader's
+// initial heading. A spot is used only if it and the straight line to it are
+// free; otherwise the follower keeps its spawn position.
+void SceneServices::placeInFormation(const QList<Agent *> &group, double spacing)
+{
+  PedestrianPlanner &planner = PedestrianPlanner::instance();
+  Agent *leader = group.first();
+  Ped::Tvector origin = leader->getPosition();
+
+  Ped::Tvector heading(1.0, 0.0);
+  for (Waypoint *wp : leader->getWaypoints())
+  {
+    Ped::Tvector d = wp->getPosition() - origin;
+    if (d.length() > 0.5)
+    {
+      heading = d.normalized();
+      break;
+    }
+  }
+  Ped::Tvector left = heading.leftNormalVector();
+
+  auto lineFree = [&](const Ped::Tvector &to) {
+    Ped::Tvector d = to - origin;
+    int steps = std::max(1, static_cast<int>(std::ceil(d.length() / 0.1)));
+    for (int s = 1; s <= steps; s++)
+    {
+      Ped::Tvector q = origin + d * (static_cast<double>(s) / steps);
+      if (!planner.isFreeWorld(q.x, q.y))
+        return false;
+    }
+    return true;
+  };
+
+  for (int k = 1; k < group.size(); k++)
+  {
+    double side = (k % 2 == 1) ? 1.0 : -1.0;
+    double step = (k + 1) / 2;
+    Ped::Tvector spot = origin + left * (side * step * spacing);
+    if (!lineFree(spot))
+      continue;
+    Agent *a = group[k];
+    a->setPosition(spot.x, spot.y);
+    a->initialPosX = spot.x;
+    a->initialPosY = spot.y;
+  }
 }
 
 QString SceneServices::groupKeyFromConfiguration(const std::string &configuration)

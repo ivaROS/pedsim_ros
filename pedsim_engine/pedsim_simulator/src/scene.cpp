@@ -324,9 +324,9 @@ void Scene::attachGroupForces(Agent* agent, AgentGroup* group) {
 // direction: + lateral = left, + lag = ahead. Shapes follow the V / triangle
 // formations observed for walking groups (Moussaid et al. 2010): pairs walk
 // abreast, in a triple the middle person walks slightly behind.
-static void groupFormationSlots(int n, std::vector<double>& lateral,
+static void groupFormationSlots(int n, double s, std::vector<double>& lateral,
                                 std::vector<double>& lag) {
-  const double s = 0.75;  // lateral spacing between neighbours
+  // s: lateral spacing between neighbours
   lateral.assign(n, 0.0);
   lag.assign(n, 0.0);
   if (n == 2) {
@@ -353,7 +353,7 @@ static void groupFormationSlots(int n, std::vector<double>& lateral,
   for (int i = 0; i < n; i++) { lateral[i] -= mLat / n; lag[i] -= mLag / n; }
 }
 
-AgentGroup* Scene::addGroup(const QList<Agent*>& members) {
+AgentGroup* Scene::addGroup(const QList<Agent*>& members, double lateralSpacing) {
   if (members.size() < 2) return nullptr;
 
   static int nextGroupId = 0;
@@ -391,7 +391,7 @@ AgentGroup* Scene::addGroup(const QList<Agent*>& members) {
 
   // give slots by current left-to-right order so nobody has to cross over
   std::vector<double> lateral, lag;
-  groupFormationSlots(members.size(), lateral, lag);
+  groupFormationSlots(members.size(), lateralSpacing, lateral, lag);
   std::vector<int> slotOrder(members.size()), agentOrder(members.size());
   for (int i = 0; i < members.size(); i++) slotOrder[i] = agentOrder[i] = i;
   std::sort(slotOrder.begin(), slotOrder.end(),

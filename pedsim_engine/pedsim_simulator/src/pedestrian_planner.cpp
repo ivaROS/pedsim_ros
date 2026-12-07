@@ -360,6 +360,8 @@ bool PedestrianPlanner::passableCollision(int gx, int gy) const
 
 bool PedestrianPlanner::isFreeWorld(double wx, double wy) const
 {
+    // the map is loaded lazily; make sure checks at spawn time already use it
+    if (!ready_) const_cast<PedestrianPlanner*>(this)->initialize();
     if (!ready_) return true;
     auto g = worldToGrid(wx, wy);
     return passable(g.first, g.second);

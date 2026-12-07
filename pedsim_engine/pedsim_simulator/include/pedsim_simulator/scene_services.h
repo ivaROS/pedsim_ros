@@ -122,6 +122,8 @@ private:
   std::vector<pedsim::id> removePedsInPedsim();
   bool addAgentClusterToPedsim(pedsim_msgs::Ped ped, std::vector<pedsim::id> ids);
   static QString groupKeyFromConfiguration(const std::string &configuration);
+  void formWalkingGroups(const QList<Agent *> &spawned, const QMap<Agent *, QString> &configGroupKeys);
+  static void placeInFormation(const QList<Agent *> &group, double spacing);
   std::vector<flatland_msgs::Model> getFlatlandModels(pedsim_msgs::Ped ped, std::vector<pedsim::id> ids);
   std::vector<pedsim::id> generateAgentIds(pedsim::id base, int n);
   bool removeModelsInFlatland(std::vector<pedsim::id> model_names);

@@ -200,7 +200,7 @@ void Simulator::runSimulation()
       auto obstacles = getObstacles();
 
       publishAgents(agents);
-      // publishGroups(groups);
+      publishGroups();  // walking groups -> ~simulated_groups
       // publishRobotPosition();
       publishWalls(walls);
       publishObstacles(obstacles);
